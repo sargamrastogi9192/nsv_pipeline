@@ -20,7 +20,7 @@ Every S3 layer is built first; the database is written only after gold (push_sil
 | `push_gold/` | `push_gold` | run | KPIs → `ris_view_kpi`, `ris_trends_kpi` |
 | `pipeline/`, `run.py` | — | — | order, controls, logs |
 | `wfm_flow/` | cron | survey | WFM surveys that are final approved → the stages above (`Gold/Latest`, pushed) |
-| `upc_flow/` | by hand | survey | a list of UPCs from the NSV downloads → bronze … gold (per survey: `Gold/Processed_surveys/Zone=/Phase=/Cycle=/UPC=/`, never pushed); status of every survey in `logs/nsv_status.csv` |
+| `upc_flow/` | by hand | survey | a list of UPCs from the NSV downloads → bronze … gold (per survey: `Gold/Processed_surveys/Zone=/Phase=/Cycle=/UPC=/`, never pushed); status of every survey in `logs/new_surveys_status.csv` |
 | `status_update/` | cron | day | surveys whose defect cases changed in the DB since the previous DB pull → gold rebuilt; WFM surveys pushed to the DB (`status_update/README.md`) |
 
 Each folder keeps its own README with the details of its logic. Gold reads the DB tables (statuses, `master_upc_project`,

@@ -41,28 +41,29 @@ cd /root/dhms/dhms-nsv-pipeline
 
 Per survey each stage is its own `run.py --scheduled --no-write --only <stage>` (bronze, silver, images, gold); a
 warning of bronze / silver / images (data quality) is noted and the next stage runs, a failure stops that survey only.
-Result of one run: `logs/upc_flow/<time>/results.csv` (status, where it stopped, the passed warnings, the run log
-folders) + `surveys.csv`.
+The result of every survey goes to the one log file below (S3).
 
-## Status file (all runs)
+## The one log file: new_surveys_status.csv on S3
 
-`logs/nsv_status.csv` - one row per survey, **kept across runs**: run 10 UPCs today and 20 tomorrow, the file has all
-of them; a survey run again gets its row updated (not a second row).
+`s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv` - written straight to S3 at every change, so it
+always shows where a run is (also after a killed run). One row per survey, **kept across runs**: run 10 UPCs today
+and 20 tomorrow, the file has all of them; a survey run again gets its row updated (not a second row). **Several
+servers share it**: each write reads the S3 file and replaces only the rows of its own run.
 
 ```
-zone,phase,cycle,upc,bronze_status,silver_status,image_status,gold_status
-A,2,1,N/02006/03001/JK,completed,completed,completed,completed
-B,2,1,N/02015/03002/GJ,completed,failed (DQ),incomplete,incomplete
-D,1,2,N/04018/05002/AP,completed,completed,completed,failed (row drop)
-C,3,1,N/04019/04001/MP,completed,running,incomplete,incomplete
-,2,1,N/99999/00000/XX,not found,not found,not found,not found
+zone,phase,cycle,upc,bronze_status,silver_status,image_status,gold_status,note
+A,2,1,N/02006/03001/JK,completed,completed,completed,completed,
+B,2,1,N/02015/03002/GJ,completed,failed (DQ),incomplete,incomplete,silver: DQ check against D2 failed (report: Silver/_failed/) - ...
+D,1,2,N/04018/05002/AP,completed,completed,completed,failed (row drop),gold: 8 of 8 rows dropped (empty upc_id / survey_id / survey_source_id)
+C,3,1,N/04019/04001/MP,completed,running,incomplete,incomplete,
+,2,1,N/99999/00000/XX,not found,not found,not found,not found,UPC not in the NSV downloads
 ```
 
 | Value | Meaning |
 |---|---|
-| `completed` | the stage finished (a passed data-quality warning counts as finished) |
+| `completed` | the stage finished (a passed data-quality warning counts as finished; it is in `note`) |
 | `failed` | the stage failed (exit code / silver tables that failed) |
-| `failed (DQ)` | silver: the check against D2 failed -> silver not saved, images / gold not run |
+| `failed (DQ)` | silver: the check against D2 failed -> silver not saved, images / gold not run; dq report in `Silver/_failed/` |
 | `failed (row drop)` | gold ran but dropped rows of the survey (empty upc_id / survey_id / survey_source_id - e.g. the UPC is not in master_upc_project) |
 | `failed (no rows)` | gold ran but made no ris_view_data row for the survey |
 | `incomplete` | not reached, because an earlier stage failed |
@@ -70,12 +71,20 @@ C,3,1,N/04019/04001/MP,completed,running,incomplete,incomplete
 | `not found` | the UPC (with the phase / cycle / zone of the list) is not in the NSV downloads |
 | `skipped` | left out with `--skip` |
 
-The reason of every failure (DQ, dropped rows, error) is in `logs/upc_flow/<time>/results.csv` (`stopped_at`).
+`note`: why a stage failed, or the warnings that were passed. S3 cannot be written -> a warning on the screen and the
+rows go to `logs/new_surveys_status.csv` instead, so nothing is lost.
 
-Every change is written at once, so the file always shows where a run is. `cat logs/nsv_status.csv` or open it in
-Excel; `grep -v ",completed,completed,completed,completed$" logs/nsv_status.csv` lists the surveys to look at.
+## Disk of the EC2
+
+Nothing of a run stays on the EC2 disk. Silver: it does not copy the other UPCs' silver tables (16-23 GB; the display_defect_id
+counter reads them from S3), and its own bronze copy and silver output are removed as soon as they are in S3. A failed
+silver (e.g. DQ) uploads its dq report to `Silver/_failed/Zone=/Phase=/Cycle=/UPC=/` and removes its local copy too.
+(`SILVER_PULL_PREVIOUS=1` / `SILVER_KEEP_LOCAL=1` switch this off.) Bronze, images and gold work on S3 only. The
+stage logs (`logs/run_<time>/`, `bronze/logs/`) are deleted as soon as upc_flow has read them; the status file is the
+only log.
 
 Settings (`.env` or environment): `RAW_S3_ROOT` (downloads), `UPC_FLOW_GOLD_ROOT` (gold root, default
-`s3://dhms-new-stgae/DHMS/NSV/Gold/Processed_surveys`), `UPC_FLOW_STATUS_FILE` (default `logs/nsv_status.csv`).
+`s3://dhms-new-stgae/DHMS/NSV/Gold/Processed_surveys`), `UPC_FLOW_STATUS_S3` (status file on S3),
+`UPC_FLOW_STATUS_FILE` (used only when S3 cannot be written).
 
 Tests: `python -m pytest -q upc_flow/tests`

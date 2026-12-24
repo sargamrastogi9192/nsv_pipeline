@@ -62,7 +62,9 @@ FAKE = textwrap.dedent("""
     calls = json.loads(rec.read_text()) if rec.exists() else []
     calls.append({"args": a, "gold_dir": os.environ.get("S3_GOLD_OUTPUT_DIR"), "root": os.environ.get("GOLD_SURVEY_ROOT"),
                   "latest": os.environ.get("RIS_KPI_LATEST_FOLDER"), "ph": os.environ.get("SURVEY_ID_PLACEHOLDER"),
-                  "statuses": os.environ.get("SURVEY_ID_STATUSES")})
+                  "statuses": os.environ.get("SURVEY_ID_STATUSES"),
+                  "pull": os.environ.get("SILVER_PULL_PREVIOUS"), "keep": os.environ.get("SILVER_KEEP_LOCAL"),
+                  "log_s3": os.environ.get("LOG_S3_URI")})
     rec.write_text(json.dumps(calls))
     codes = json.loads(os.environ.get("FAKE_CODES", "{}"))
     code = codes.get(f"{stage}:{upc}", 0)
@@ -86,13 +88,14 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("S3_GOLD_OUTPUT_DIR", "s3://b/DHMS/NSV/Gold")
     monkeypatch.delenv("UPC_FLOW_GOLD_ROOT", raising=False)
     monkeypatch.delenv("UPC_FLOW_STATUS_FILE", raising=False)
+    monkeypatch.setenv("UPC_FLOW_STATUS_S3", str(tmp_path / "shared" / "new_surveys_status.csv"))   # stands in for S3
     monkeypatch.delenv("GOLD_SURVEY_ROOT", raising=False)
     return tmp_path
 
 
 def status_rows(tmp_path):
     import csv
-    with open(tmp_path / "logs" / "nsv_status.csv", newline="", encoding="utf-8") as f:
+    with open(tmp_path / "shared" / "new_surveys_status.csv", newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
 
@@ -132,8 +135,8 @@ def test_warning_passes_failure_skips_survey_but_not_others(fake, monkeypatch):
     assert ("images", "N/01002/01001/GJ") in stages and ("gold", "N/01002/01001/GJ") in stages   # warning passed
     assert ("images", "N/08009/04001/GJ") not in stages                    # silver failed -> survey stopped
     assert ("gold", "N/08009/04001/GJ") not in stages
-    res = (sorted((fake / "logs" / "upc_flow").iterdir())[-1] / "results.csv").read_text()
-    assert "warnings" in res and "failed" in res
+    notes = " ".join(r["note"] for r in status_rows(fake))
+    assert "warning" in notes and "exit code 3" in notes
     st = {r["upc"] + r["cycle"]: r for r in status_rows(fake)}
     assert st["N/01002/01001/GJ1"]["bronze_status"] == "completed"              # passed warning = finished
     bad = st["N/08009/04001/GJ1"]
@@ -144,7 +147,7 @@ def test_warning_passes_failure_skips_survey_but_not_others(fake, monkeypatch):
 def test_dry_run_and_skip(fake):
     assert flow.main(["--upc", "N/01002/01001/GJ", "--dry-run"]) == 0
     assert not (fake / "calls.json").exists()
-    assert not (fake / "logs" / "nsv_status.csv").exists()                # dry run: no status rows
+    assert not (fake / "shared" / "new_surveys_status.csv").exists()              # dry run: no status rows
     assert flow.main(["--upc", "N/08009/04001/GJ", "--skip", "images", "--gold-root", "s3://b/x"]) == 0
     c = calls(fake)
     assert [x["args"][x["args"].index("--only") + 1] for x in c] == ["bronze", "silver", "gold"]
@@ -219,8 +222,8 @@ def test_silver_with_failed_tables_stops_the_survey(fake, monkeypatch):
     assert stages == ["bronze", "silver"]                     # no images, no gold
     r = status_rows(fake)[0]
     assert (r["silver_status"], r["image_status"], r["gold_status"]) == ("failed", "incomplete", "incomplete")
-    res = (sorted((fake / "logs" / "upc_flow").iterdir())[-1] / "results.csv").read_text()
-    assert "table run(s) FAILED" in res and "OutOfBoundsDatetime" in res
+    note = status_rows(fake)[0]["note"]
+    assert "table run(s) FAILED" in note and "OutOfBoundsDatetime" in note
 
 
 def test_dropped_dates_reported_and_survey_goes_on(fake, monkeypatch):
@@ -229,8 +232,7 @@ def test_dropped_dates_reported_and_survey_goes_on(fake, monkeypatch):
     assert flow.main(["--upc", "N/08009/04001/GJ"]) == 0
     stages = [x["args"][x["args"].index("--only") + 1] for x in calls(fake)]
     assert stages == ["bronze", "silver", "images", "gold"]          # moved forward
-    res = (sorted((fake / "logs" / "upc_flow").iterdir())[-1] / "results.csv").read_text(encoding="utf-8")
-    assert "warnings" in res and "202-07-14" in res
+    assert "202-07-14" in status_rows(fake)[0]["note"]
 
 
 def test_silver_dq_fail_status_and_no_gold(fake, monkeypatch):
@@ -242,8 +244,7 @@ def test_silver_dq_fail_status_and_no_gold(fake, monkeypatch):
     r = status_rows(fake)[0]
     assert (r["bronze_status"], r["silver_status"], r["image_status"], r["gold_status"]) == \
         ("completed", "failed (DQ)", "incomplete", "incomplete")
-    res = (sorted((fake / "logs" / "upc_flow").iterdir())[-1] / "results.csv").read_text(encoding="utf-8")
-    assert "DQ check against D2 failed" in res
+    assert "DQ check against D2 failed" in r["note"]
 
 
 def test_gold_row_drop_status(fake, monkeypatch):
@@ -252,11 +253,52 @@ def test_gold_row_drop_status(fake, monkeypatch):
     assert flow.main(["--upc", "N/08009/04001/GJ"]) == 1
     r = status_rows(fake)[0]
     assert (r["silver_status"], r["image_status"], r["gold_status"]) == ("completed", "completed", "failed (row drop)")
-    res = (sorted((fake / "logs" / "upc_flow").iterdir())[-1] / "results.csv").read_text(encoding="utf-8")
-    assert "8 of 8 rows dropped" in res
+    assert "8 of 8 rows dropped" in r["note"]
 
 
 def test_gold_failure_status(fake, monkeypatch):
     monkeypatch.setenv("FAKE_CODES", json.dumps({"gold:N/08009/04001/GJ": 1}))
     assert flow.main(["--upc", "N/08009/04001/GJ"]) == 1
     assert status_rows(fake)[0]["gold_status"] == "failed"
+
+
+def test_status_file_written_to_shared_location_and_silver_keeps_nothing_local(fake):
+    assert flow.main(["--upc", "N/08009/04001/GJ"]) == 0
+    shared = (fake / "shared" / "new_surveys_status.csv").read_text(encoding="utf-8")
+    assert "N/08009/04001/GJ,completed,completed,completed,completed" in shared
+    assert all(x["pull"] == "0" and x["keep"] == "0" for x in calls(fake))   # silver: no copies on the EC2 disk
+
+
+def test_two_servers_share_one_status_file(tmp_path):
+    shared = tmp_path / "s3" / "new_surveys_status.csv"
+    a = flow.StatusFile(tmp_path / "a.csv", str(shared))
+    b = flow.StatusFile(tmp_path / "b.csv", str(shared))
+    a.set({"zone": "A", "phase": "1", "cycle": "1", "upc": "N/1"}, bronze_status="running")
+    b.set({"zone": "B", "phase": "1", "cycle": "1", "upc": "N/2"}, bronze_status="completed")
+    a.set({"zone": "A", "phase": "1", "cycle": "1", "upc": "N/1"}, bronze_status="completed", silver_status="failed (DQ)")
+    rows = {r["upc"]: r for r in flow._read_rows(shared)}
+    assert set(rows) == {"N/1", "N/2"}                                   # neither server lost the other's row
+    assert rows["N/1"]["silver_status"] == "failed (DQ)" and rows["N/2"]["bronze_status"] == "completed"
+    c = flow.StatusFile(tmp_path / "c.csv", str(shared))                # a new run starts from the shared file
+    assert {flow.StatusFile._key(r)[3] for r in c.rows} == {"N/1", "N/2"}
+
+
+def test_status_s3_unreachable_keeps_local_copy(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("no network")
+    monkeypatch.setattr(flow, "_read_rows", lambda loc: [] if not str(loc).startswith("s3://") else boom())
+    s = flow.StatusFile(tmp_path / "local.csv", "s3://bucket/x.csv")
+    s.set({"zone": "A", "phase": "1", "cycle": "1", "upc": "N/1"}, bronze_status="completed")
+    assert "N/1" in (tmp_path / "local.csv").read_text(encoding="utf-8")
+
+
+def test_nothing_of_the_run_left_on_disk(fake):
+    assert flow.main(["--upc", "N/08009/04001/GJ"]) == 0
+    logs = fake / "logs"
+    left = [p for p in logs.rglob("*") if p.is_file() and p.name != ".lock"] if logs.exists() else []
+    assert left == []                                                     # stage logs deleted, no local status
+    assert all(x["log_s3"] == "none" for x in calls(fake))               # run.py copies no log folder to S3
+
+
+def test_default_status_file_name():
+    assert flow.STATUS_S3_DEFAULT == "s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv"

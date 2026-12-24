@@ -76,6 +76,8 @@ def main() -> int:
         code = run.summary()
 
     log_s3 = s.get("LOG_S3_URI").rstrip("/")
+    if log_s3.lower() in ("none", "off", "-"):        # LOG_S3_URI=none: no copy (upc_flow: one status file only)
+        log_s3 = ""
     if log_s3:                                        # copy the run's log folder to S3 (failure only warns)
         dest = f"{log_s3}/{run.dir.name}/"
         rc = subprocess.call(["aws", "s3", "cp", str(run.dir), dest, "--recursive", "--only-show-errors"])

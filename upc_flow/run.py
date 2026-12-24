@@ -16,15 +16,21 @@
    Gold/Latest - what push_gold reads - is never touched. survey_id = wfm_survey_schedule.id of the same upc + phase +
    cycle with current_status 'Survey Final Approved' only; a survey without one gets the survey_id placeholder
    <UPC>_P<phase>_C<cycle>_<hash> (same on every run, so a re-run overwrites it).
-4. Status file (UPC_FLOW_STATUS_FILE, default logs/nsv_status.csv), one row per survey, kept across runs (a re-run of
-   the same survey updates its row, a new survey is added):
-       zone, phase, cycle, upc, bronze_status, silver_status, image_status, gold_status
+4. ONE log file, on S3 (UPC_FLOW_STATUS_S3, default s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv),
+   written at every change; one row per survey, kept across runs and shared by
+   several servers (each write replaces only the rows of its own run; a re-run of a survey updates its row):
+       zone, phase, cycle, upc, bronze_status, silver_status, image_status, gold_status, note (why it failed)
    running = started and not finished (stays so when the run is killed) | completed = finished (a passed
    data-quality warning counts as finished) | failed = the stage failed | failed (DQ) = silver's check against D2
    failed (silver not saved, gold not run) | failed (row drop) = gold dropped rows of the survey (no upc_id /
    survey_id / survey_source_id) | failed (no rows) = gold made no row for it | incomplete = not reached (an earlier
    stage failed) | not found = the UPC is not in the downloads | skipped = left out with --skip.
-push_silver / push_gold are never run. Result: logs/upc_flow/<time>/results.csv (+ surveys.csv, the run logs).
+5. Disk: silver does not keep its data on the EC2 disk (SILVER_PULL_PREVIOUS=0, SILVER_KEEP_LOCAL=0): the bronze copy
+   and the silver output are removed once uploaded to S3; a failed silver uploads its dq report to
+   Silver/_failed/<Zone/Phase/Cycle/UPC>/ and keeps nothing either.
+6. Nothing is kept on the EC2 disk: silver removes its data once in S3, and the stage logs (logs/run_<time>/,
+   bronze/logs/) are deleted as soon as upc_flow has read them. Only if S3 cannot be written does the status go to
+   logs/new_surveys_status.csv (a warning says so). push_silver / push_gold are never run.
 """
 import argparse
 import csv
@@ -39,8 +45,9 @@ ROOT = Path(__file__).resolve().parents[1]
 RUN_PY = Path(os.getenv("UPC_FLOW_RUN_PY") or ROOT / "run.py")     # tests point this to a fake run.py
 SURVEY_STAGES = ["bronze", "silver", "images"]
 GOLD_ROOT_DEFAULT = "s3://dhms-new-stgae/DHMS/NSV/Gold/Processed_surveys"
-STATUS_COLUMNS = ["zone", "phase", "cycle", "upc", "bronze_status", "silver_status", "image_status", "gold_status"]
-STAGE_COLUMNS = ["bronze_status", "silver_status", "image_status", "gold_status"]
+STATUS_COLUMNS = ["zone", "phase", "cycle", "upc", "bronze_status", "silver_status", "image_status", "gold_status",
+                  "note"]
+STAGE_COLUMNS = ["bronze_status", "silver_status", "image_status", "gold_status"]   # + note: why it failed
 STAGE_COLUMN = {"bronze": "bronze_status", "silver": "silver_status", "images": "image_status", "gold": "gold_status"}
 RUNNING, COMPLETED, INCOMPLETE, NOT_FOUND, SKIPPED = "running", "completed", "incomplete", "not found", "skipped"
 FAILED, FAILED_DQ, FAILED_ROW_DROP, FAILED_NO_ROWS = "failed", "failed (DQ)", "failed (row drop)", "failed (no rows)"
@@ -255,31 +262,112 @@ def gold_env(base_env, gold_root, sv):
             "SURVEY_ID_STATUSES": "Survey Final Approved"}
 
 
-class StatusFile:
-    """logs/nsv_status.csv: one row per survey (zone, phase, cycle, upc), kept across runs. Every change is written at
-    once (temp file + rename), so the file shows where a run is - and where a killed run stopped."""
+STATUS_S3_DEFAULT = "s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv"
+KEY = ("zone", "phase", "cycle", "upc")
 
-    def __init__(self, path):
-        self.path = Path(path)
+
+def _read_rows(location):
+    """Rows of a status CSV on S3 or on disk ([] when it does not exist yet)."""
+    import io
+    if str(location).startswith("s3://"):
+        import boto3
+        bucket, _, key = str(location)[5:].partition("/")
+        try:
+            body = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8-sig")
+        except Exception as e:                                     # noqa: BLE001
+            if "NoSuchKey" in type(e).__name__ or "NoSuchKey" in str(e) or "404" in str(e):
+                return []
+            raise
+        reader = csv.DictReader(io.StringIO(body))
+    else:
+        if not Path(location).is_file():
+            return []
+        reader = csv.DictReader(io.StringIO(Path(location).read_text(encoding="utf-8-sig")))
+    return [{c: (r.get(c) or "") for c in STATUS_COLUMNS} for r in reader]
+
+
+def _write_rows(location, rows):
+    """Status CSV to S3 (one put) or to disk (temp file + rename)."""
+    import io
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, STATUS_COLUMNS, lineterminator="\n")
+    w.writeheader()
+    w.writerows(rows)
+    if str(location).startswith("s3://"):
+        import boto3
+        bucket, _, key = str(location)[5:].partition("/")
+        boto3.client("s3").put_object(Bucket=bucket, Key=key, Body=buf.getvalue().encode("utf-8"),
+                                      ContentType="text/csv")
+        return
+    path = Path(location)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(buf.getvalue(), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class StatusFile:
+    """new_surveys_status.csv - the ONE log file of the NSV runs, on S3 (UPC_FLOW_STATUS_S3, default
+    s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv). One row per survey (zone, phase, cycle, upc),
+    kept across runs; every change is written at once, so it shows where a run is - and where a killed run stopped.
+    Each write reads the S3 file first and replaces only the rows of the surveys THIS run changed, so two servers can
+    share it. Nothing is written on the EC2 disk - except when S3 cannot be written: then a warning, and the rows go
+    to the fallback file (logs/new_surveys_status.csv) so they are not lost. remote=None: the local file only."""
+
+    def __init__(self, path, remote=None):
+        self.path = Path(path)                                    # fallback / local-only file
+        self.remote = remote
+        self.touched = {}                                         # key -> row changed by this run
         self.rows = []
-        if self.path.is_file():
-            with open(self.path, newline="", encoding="utf-8-sig") as f:
-                self.rows = [{c: (r.get(c) or "") for c in STATUS_COLUMNS} for r in csv.DictReader(f)]
+        try:
+            self.rows = _read_rows(self.remote or self.path)
+        except Exception as e:                                    # noqa: BLE001
+            log(f"  WARNING: status file {self.remote} not readable ({type(e).__name__}: {e})")
+            self.rows = _read_rows(self.path)
+
+    @staticmethod
+    def _key(row):
+        return tuple(str(row.get(k) or "") for k in KEY)
+
+    def _merge(self, other):
+        """Rows of `other` (the shared file) for surveys this run did not change replace / add to self.rows."""
+        mine = {self._key(r): r for r in self.rows}
+        for r in other:
+            k = self._key(r)
+            if k not in self.touched:
+                mine[k] = r
+        order = [self._key(r) for r in other]
+        self.rows = sorted(mine.values(), key=lambda r: order.index(self._key(r)) if self._key(r) in order else len(order))
 
     def set(self, survey, **status):
-        key = tuple(str(survey.get(k) or "") for k in ("zone", "phase", "cycle", "upc"))
-        row = next((r for r in self.rows if tuple(r[k] for k in ("zone", "phase", "cycle", "upc")) == key), None)
+        key = self._key(survey)
+        row = next((r for r in self.rows if self._key(r) == key), None)
         if row is None:
-            row = dict(zip(("zone", "phase", "cycle", "upc"), key), **{c: "" for c in STATUS_COLUMNS[4:]})
+            row = dict(zip(KEY, key), **{c: "" for c in STATUS_COLUMNS[4:]})
             self.rows.append(row)
         row.update(status)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        with open(tmp, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, STATUS_COLUMNS)
-            w.writeheader()
-            w.writerows(self.rows)
-        os.replace(tmp, self.path)
+        self.touched[key] = row
+        if not self.remote:
+            _write_rows(self.path, self.rows)
+            return
+        try:                                                      # newest shared file + this run's rows
+            self._merge(_read_rows(self.remote))
+            _write_rows(self.remote, self.rows)
+        except Exception as e:                                    # noqa: BLE001
+            log(f"  WARNING: status file {self.remote} not written ({type(e).__name__}: {e}) - saved to {self.path}")
+            _write_rows(self.path, self.rows)
+
+
+def remove(path):
+    """Delete a local file / folder of this run (logs, survey lists) - nothing of a run stays on the EC2 disk."""
+    import shutil
+    if path and Path(path).is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    elif path and Path(path).exists():
+        Path(path).unlink(missing_ok=True)
+
+
+BRONZE_LOGS = ROOT / "bronze" / "logs"         # bronze/run_download.py writes its log + folder mapping here
 
 
 def main(argv=None):
@@ -293,8 +381,10 @@ def main(argv=None):
     p.add_argument("--gold-root", "--gold-dir", dest="gold_root",
                    help=f"gold root; each survey in <root>/Zone=/Phase=/Cycle=/UPC=/ (default UPC_FLOW_GOLD_ROOT, "
                         f"else {GOLD_ROOT_DEFAULT})")
-    p.add_argument("--status-file", help="status file kept across runs (default UPC_FLOW_STATUS_FILE, "
-                                         "else <LOG_DIR>/nsv_status.csv)")
+    p.add_argument("--status-s3", help=f"the status file on S3 (default UPC_FLOW_STATUS_S3, else {STATUS_S3_DEFAULT}; "
+                                       "'none' = a local file instead)")
+    p.add_argument("--status-file", help="local file used only when S3 cannot be written / with --status-s3 none "
+                                         "(default UPC_FLOW_STATUS_FILE, else <LOG_DIR>/new_surveys_status.csv)")
     p.add_argument("--skip", action="append", default=[], choices=SURVEY_STAGES + ["gold"], help="leave out a stage")
     p.add_argument("--continue-on-warning", default="bronze,silver,images",
                    help="stages whose warning is noted and passed (default bronze,silver,images)")
@@ -307,7 +397,9 @@ def main(argv=None):
     raw_root = (o.raw_root or s.get("RAW_S3_ROOT")).strip()
     gold_root = (o.gold_root or s.get("UPC_FLOW_GOLD_ROOT") or GOLD_ROOT_DEFAULT).rstrip("/")
     log_dir = s.path("LOG_DIR", "logs")
-    status_path = Path(o.status_file or s.get("UPC_FLOW_STATUS_FILE") or log_dir / "nsv_status.csv")
+    status_path = Path(o.status_file or s.get("UPC_FLOW_STATUS_FILE") or log_dir / "new_surveys_status.csv")
+    status_s3 = (o.status_s3 or s.get("UPC_FLOW_STATUS_S3") or STATUS_S3_DEFAULT).strip()
+    status_s3 = None if status_s3.lower() in ("none", "off", "-") else status_s3
     wanted = read_list(o.upcs, o.upc, o.sheet)
     if o.zone:
         wanted = [r for r in wanted if r["zone"] in ("", o.zone.strip().upper())]
@@ -317,7 +409,7 @@ def main(argv=None):
         p.error("no downloads root: RAW_S3_ROOT is empty in .env (or give --raw-root)")
 
     log(f"UPC flow | {len(wanted)} list row(s) | downloads {raw_root} | gold -> {gold_root}/Zone=/Phase=/Cycle=/UPC=/ "
-        f"| status {status_path} | no database writes")
+        f"| status {status_s3 or status_path} | no database writes")
     surveys, missing = find_surveys(raw_root, wanted)
     if o.limit:
         surveys = surveys[:o.limit]
@@ -326,21 +418,19 @@ def main(argv=None):
     for r in missing:
         log(f"  NOT FOUND in the downloads: {r['upc']} phase {r['phase'] or 'any'} cycle {r['cycle'] or 'any'} "
             f"zone {r['zone'] or 'any'}")
-    work = log_dir / "upc_flow" / datetime.now().strftime("%Y%m%d_%H%M%S")
-    work.mkdir(parents=True, exist_ok=True)
-    with open(work / "surveys.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, ["zone", "phase", "cycle", "upc"])
-        w.writeheader()
-        w.writerows({k: sv[k] for k in ("zone", "phase", "cycle", "upc")} for sv in surveys)
-    status = None if o.dry_run else StatusFile(status_path)
+    status = None if o.dry_run else StatusFile(status_path, status_s3)
     for r in missing if status else []:
-        status.set(r, **{c: NOT_FOUND for c in STAGE_COLUMNS})
+        status.set(r, **{**{c: NOT_FOUND for c in STAGE_COLUMNS}, "note": "UPC not in the NSV downloads"})
     if o.dry_run or not surveys:
-        log(f"{'dry run - ' if o.dry_run else ''}{len(surveys)} survey(s) found, list: {work / 'surveys.csv'}"
-            + ("" if o.dry_run else f" | status: {status_path}"))
+        log(f"{'dry run - ' if o.dry_run else ''}{len(surveys)} survey(s) found"
+            + ("" if o.dry_run else f" | status: {status_s3 or status_path}"))
         return 0 if surveys else 1
 
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    # silver keeps nothing on the EC2 disk: no local copy of the other UPCs' silver tables (the display_defect_id
+    # counter reads S3 itself) and its own bronze / silver copy is removed once uploaded (silver/run_silver_s3.sh)
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "SILVER_PULL_PREVIOUS": "0", "SILVER_KEEP_LOCAL": "0",
+           # the status file is the only log: run.py does not copy its log folders to S3 (and upc_flow deletes them)
+           "LOG_S3_URI": "none"}
     if o.raw_root:
         env["RAW_S3_ROOT"] = raw_root
     go_on = {x.strip() for x in o.continue_on_warning.split(",") if x.strip()}
@@ -349,55 +439,54 @@ def main(argv=None):
     for n, sv in enumerate(surveys, 1):
         log(f"\n######## {n}/{len(surveys)}  {sv['upc']} zone {sv['zone']} phase {sv['phase']} cycle {sv['cycle']}")
         r = {**{k: sv[k] for k in ("zone", "phase", "cycle", "upc")}, "status": "ok", "stopped_at": "",
-             "warnings": [], "logs": []}
-        status.set(sv, **{col: (SKIPPED if st in o.skip else INCOMPLETE) for st, col in STAGE_COLUMN.items()})
+             "warnings": []}
+        status.set(sv, **{col: (SKIPPED if st in o.skip else INCOMPLETE) for st, col in STAGE_COLUMN.items()},
+                   note="")
         for stage in stages:
             status.set(sv, **{STAGE_COLUMN[stage]: RUNNING})
             args = ["--only", stage, "--zone", sv["zone"], "--phase", sv["phase"], "--cycle", sv["cycle"],
                     "--upc", sv["upc"]]
             if stage == "gold":
                 log(f"  gold -> {gold_folder(gold_root, sv)}/ (Gold/Latest not touched)")
+            bronze_logs = set(BRONZE_LOGS.glob("*")) if BRONZE_LOGS.is_dir() else set()
             code, folder, why = run_py(args, gold_env(env, gold_root, sv) if stage == "gold" else env, log_dir)
-            r["logs"] += [str(folder)] if folder else []
+            # what the stage log says, read before the log is deleted (nothing of a run is kept on the EC2 disk)
             if stage == "silver":                     # bad dates the silver run left empty (e.g. '202-07-14')
                 r["warnings"] += dropped_dates(folder)
             failed_tables = silver_failures(folder) if stage == "silver" else None
+            dq = stage == "silver" and silver_dq_failed(folder)
+            problem, problem_note = gold_problem(folder) if stage == "gold" and code == 0 else (None, "")
+            remove(folder)
+            for f in (set(BRONZE_LOGS.glob("*")) - bronze_logs) if BRONZE_LOGS.is_dir() else ():
+                remove(f)
             if failed_tables:                         # silver wrote no / not all tables: gold must not use it
                 r["status"], r["stopped_at"] = "failed", failed_tables
-                status.set(sv, **{STAGE_COLUMN[stage]: FAILED})
+                status.set(sv, **{STAGE_COLUMN[stage]: FAILED}, note=failed_tables)
                 log(f"  FAILED at silver: {failed_tables} - next survey")
                 break
-            if code == 0 and stage == "gold":
-                problem, note = gold_problem(folder)
-                if problem:                           # gold ran, but rows of the survey were dropped / none made
-                    r["status"], r["stopped_at"] = "failed", note
-                    status.set(sv, **{STAGE_COLUMN[stage]: problem})
-                    log(f"  FAILED at gold: {note}")
-                    break
+            if problem:                               # gold ran, but rows of the survey were dropped / none made
+                r["status"], r["stopped_at"] = "failed", problem_note
+                status.set(sv, **{STAGE_COLUMN[stage]: problem}, note=problem_note)
+                log(f"  FAILED at gold: {problem_note}")
+                break
             if code == 0:
                 status.set(sv, **{STAGE_COLUMN[stage]: COMPLETED})
                 continue
             if code == 1 and why and "warning (exit" in why and stage in go_on:
                 r["warnings"].append(why)
-                status.set(sv, **{STAGE_COLUMN[stage]: COMPLETED})
+                status.set(sv, **{STAGE_COLUMN[stage]: COMPLETED}, note=" | ".join(r["warnings"]))
                 log(f"  WARNING passed ({stage}): {why}")
                 continue
             r["status"], r["stopped_at"] = "failed", why or f"{stage}: exit code {code}"
-            dq = stage == "silver" and silver_dq_failed(folder)
             if dq:
-                r["stopped_at"] = f"silver: DQ check against D2 failed - {r['stopped_at']}"
-            status.set(sv, **{STAGE_COLUMN[stage]: FAILED_DQ if dq else FAILED})
+                r["stopped_at"] = f"silver: DQ check against D2 failed (report: Silver/_failed/) - {r['stopped_at']}"
+            status.set(sv, **{STAGE_COLUMN[stage]: FAILED_DQ if dq else FAILED}, note=r["stopped_at"])
             log(f"  FAILED at {stage}: {r['stopped_at']} - next survey")
             break
         if r["status"] == "ok" and r["warnings"]:
             r["status"] = "warnings"
+            status.set(sv, note=" | ".join(r["warnings"]))
         results.append(r)
-
-    with open(work / "results.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, ["zone", "phase", "cycle", "upc", "status", "stopped_at", "warnings", "logs"])
-        w.writeheader()
-        for r in results:
-            w.writerow({**r, "warnings": " | ".join(r["warnings"]), "logs": " ".join(r["logs"])})
 
     log("\n######## result")
     for r in results:
@@ -405,7 +494,7 @@ def main(argv=None):
             f"{'  - ' + r['stopped_at'] if r['stopped_at'] else ''}")
     for r in missing:
         log(f"  not found  {r['upc']} phase {r['phase'] or 'any'} cycle {r['cycle'] or 'any'}")
-    log(f"gold: {gold_root}/Zone=/Phase=/Cycle=/UPC=/   |   results: {work / 'results.csv'}   |   status: {status_path}")
+    log(f"gold: {gold_root}/Zone=/Phase=/Cycle=/UPC=/   |   status: {status_s3 or status_path}")
     return 0 if all(r["status"] in ("ok", "warnings") for r in results) and not missing else 1
 
 
