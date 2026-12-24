@@ -16,6 +16,10 @@
    Gold/Latest - what push_gold reads - is never touched. survey_id = wfm_survey_schedule.id of the same upc + phase +
    cycle with current_status 'Survey Final Approved' only; a survey without one gets the survey_id placeholder
    <UPC>_P<phase>_C<cycle>_<hash> (same on every run, so a re-run overwrites it).
+3b. Survey end date (= detected_on): wfm_survey_schedule.scheduled_date (DB export in S3_DB_TABLES_DIR) of the row with
+   the same upc + survey_phase + survey_cycle and current_status 'Survey Final Approved', given to silver as
+   NSV_SURVEY_END_DATE; no such date -> silver is not run for the survey (failed, note says why). The start date
+   comes from the D2 Inputs (Thresholds) 'Date of Survey' (silver).
 4. ONE log file, on S3 (UPC_FLOW_STATUS_S3, default s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv),
    written at every change; one row per survey, kept across runs and shared by
    several servers (each write replaces only the rows of its own run; a re-run of a survey updates its row):
@@ -358,6 +362,41 @@ class StatusFile:
             _write_rows(self.path, self.rows)
 
 
+# survey end date of an NSV survey (= detected_on): wfm_survey_schedule.scheduled_date of the row with the same
+# upc + survey_phase + survey_cycle and current_status 'Survey Final Approved' (the DB export in S3_DB_TABLES_DIR).
+# The start date is not needed: silver takes it from the D2 Inputs (Thresholds) 'Date of Survey'.
+END_DATE_COLUMN = "scheduled_date"
+END_DATE_STATUS = "Survey Final Approved"
+DB_TABLES_DEFAULT = "s3://dhms-new-stgae/NSV/DHMS/DIC_Staging/Latest"
+
+
+def survey_end_dates(db_dir):
+    """{(upc, phase, cycle): 'YYYY-MM-DD'} from wfm_survey_schedule.scheduled_date (Final Approved rows); a survey
+    with several different dates is left out (logged). Raises when the table / its columns cannot be read."""
+    sys.path.insert(0, str(ROOT / "gold" / "src"))
+    import pandas as pd
+    from ris_kpi.common.db_ids import _number
+    from ris_kpi.common.db_tables import find_db_table, read_db_table
+    from ris_kpi.common.keys import upc_slash
+    location = find_db_table(db_dir, "wfm_survey_schedule")
+    w = read_db_table(location)
+    need = ["upc", "survey_phase", "survey_cycle", "current_status", END_DATE_COLUMN]
+    missing = [c for c in need if c not in w.columns]
+    if missing:
+        raise ValueError(f"wfm_survey_schedule ({location}) has no column(s) {', '.join(missing)}")
+    final = w["current_status"].astype("string").str.strip().str.lower() == END_DATE_STATUS.lower()
+    df = pd.DataFrame({"upc": upc_slash(w["upc"].astype("string").str.strip()),
+                       "phase": _number(w["survey_phase"]), "cycle": _number(w["survey_cycle"]),
+                       "date": pd.to_datetime(w[END_DATE_COLUMN], errors="coerce").dt.strftime("%Y-%m-%d")})
+    df = df[final.fillna(False).to_numpy()].dropna().drop_duplicates()
+    n = df.groupby(["upc", "phase", "cycle"])["date"].transform("nunique")
+    for (u, ph, cy), g in df[n > 1].groupby(["upc", "phase", "cycle"]):
+        log(f"  WARNING: {u} phase {ph} cycle {cy}: several {END_DATE_COLUMN} values {sorted(g['date'])} - none used")
+    ok = df[n == 1]
+    log(f"  survey end dates: {len(ok)} survey(s) with a '{END_DATE_STATUS}' {END_DATE_COLUMN} in {location}")
+    return {(u, str(ph), str(cy)): d for u, ph, cy, d in zip(ok["upc"], ok["phase"], ok["cycle"], ok["date"])}
+
+
 def remove(path):
     """Delete a local file / folder of this run (logs, survey lists) - nothing of a run stays on the EC2 disk."""
     import shutil
@@ -428,6 +467,12 @@ def main(argv=None):
 
     # silver keeps nothing on the EC2 disk: no local copy of the other UPCs' silver tables (the display_defect_id
     # counter reads S3 itself) and its own bronze / silver copy is removed once uploaded (silver/run_silver_s3.sh)
+    try:
+        end_dates = survey_end_dates(s.get("S3_DB_TABLES_DIR") or DB_TABLES_DEFAULT)
+    except Exception as e:                                       # noqa: BLE001
+        log(f"STOP: survey end dates not readable ({type(e).__name__}: {e}) - silver needs them "
+            f"(wfm_survey_schedule.{END_DATE_COLUMN})")
+        return 2
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "SILVER_PULL_PREVIOUS": "0", "SILVER_KEEP_LOCAL": "0",
            # the status file is the only log: run.py does not copy its log folders to S3 (and upc_flow deletes them)
            "LOG_S3_URI": "none"}
@@ -442,14 +487,23 @@ def main(argv=None):
              "warnings": []}
         status.set(sv, **{col: (SKIPPED if st in o.skip else INCOMPLETE) for st, col in STAGE_COLUMN.items()},
                    note="")
+        end_date = end_dates.get((sv["upc"], sv["phase"], sv["cycle"]))
+        sv_env = {**env, "NSV_SURVEY_END_DATE": end_date or ""}    # start: D2 Inputs 'Date of Survey' (silver)
         for stage in stages:
+            if stage == "silver" and not end_date:                 # silver would stop: detected_on = end date
+                why = (f"silver: no survey end date - no '{END_DATE_STATUS}' row with {END_DATE_COLUMN} in "
+                       f"wfm_survey_schedule for this upc + phase + cycle (or several different dates)")
+                r["status"], r["stopped_at"] = "failed", why
+                status.set(sv, **{STAGE_COLUMN[stage]: FAILED}, note=why)
+                log(f"  FAILED at silver: {why} - next survey")
+                break
             status.set(sv, **{STAGE_COLUMN[stage]: RUNNING})
             args = ["--only", stage, "--zone", sv["zone"], "--phase", sv["phase"], "--cycle", sv["cycle"],
                     "--upc", sv["upc"]]
             if stage == "gold":
                 log(f"  gold -> {gold_folder(gold_root, sv)}/ (Gold/Latest not touched)")
             bronze_logs = set(BRONZE_LOGS.glob("*")) if BRONZE_LOGS.is_dir() else set()
-            code, folder, why = run_py(args, gold_env(env, gold_root, sv) if stage == "gold" else env, log_dir)
+            code, folder, why = run_py(args, gold_env(sv_env, gold_root, sv) if stage == "gold" else sv_env, log_dir)
             # what the stage log says, read before the log is deleted (nothing of a run is kept on the EC2 disk)
             if stage == "silver":                     # bad dates the silver run left empty (e.g. '202-07-14')
                 r["warnings"] += dropped_dates(folder)

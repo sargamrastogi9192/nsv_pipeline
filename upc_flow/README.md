@@ -43,6 +43,16 @@ Per survey each stage is its own `run.py --scheduled --no-write --only <stage>` 
 warning of bronze / silver / images (data quality) is noted and the next stage runs, a failure stops that survey only.
 The result of every survey goes to the one log file below (S3).
 
+## Survey dates
+
+| Date | From |
+|---|---|
+| end date (= detected_on, the survey's date in silver and gold) | `wfm_survey_schedule.scheduled_date` (DB export in `S3_DB_TABLES_DIR`) of the row with the same upc + survey_phase + survey_cycle and `current_status` = `Survey Final Approved` |
+| start date | the D2 Inputs (Thresholds) sheet, 'Date of Survey' (silver) |
+
+No such end date (no Final Approved row, or several different dates) -> silver is not run for that survey:
+`silver_status` = `failed`, `note` says why. The table not readable at all -> the run stops before any survey.
+
 ## The one log file: new_surveys_status.csv on S3
 
 `s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv` - written straight to S3 at every change, so it

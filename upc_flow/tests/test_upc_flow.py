@@ -64,7 +64,8 @@ FAKE = textwrap.dedent("""
                   "latest": os.environ.get("RIS_KPI_LATEST_FOLDER"), "ph": os.environ.get("SURVEY_ID_PLACEHOLDER"),
                   "statuses": os.environ.get("SURVEY_ID_STATUSES"),
                   "pull": os.environ.get("SILVER_PULL_PREVIOUS"), "keep": os.environ.get("SILVER_KEEP_LOCAL"),
-                  "log_s3": os.environ.get("LOG_S3_URI")})
+                  "log_s3": os.environ.get("LOG_S3_URI"),
+                  "end": os.environ.get("NSV_SURVEY_END_DATE")})
     rec.write_text(json.dumps(calls))
     codes = json.loads(os.environ.get("FAKE_CODES", "{}"))
     code = codes.get(f"{stage}:{upc}", 0)
@@ -90,7 +91,12 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.delenv("UPC_FLOW_STATUS_FILE", raising=False)
     monkeypatch.setenv("UPC_FLOW_STATUS_S3", str(tmp_path / "shared" / "new_surveys_status.csv"))   # stands in for S3
     monkeypatch.delenv("GOLD_SURVEY_ROOT", raising=False)
+    monkeypatch.setattr(flow, "survey_end_dates", lambda db_dir: dict(END_DATES))
     return tmp_path
+
+
+END_DATES = {("N/01002/01001/GJ", "1", "1"): "2026-05-01", ("N/01002/01001/GJ", "1", "2"): "2026-06-01",
+             ("N/08009/04001/GJ", "2", "1"): "2026-07-14"}
 
 
 def status_rows(tmp_path):
@@ -302,3 +308,40 @@ def test_nothing_of_the_run_left_on_disk(fake):
 
 def test_default_status_file_name():
     assert flow.STATUS_S3_DEFAULT == "s3://dhms-new-stgae/DHMS/NSV/Pipeline/logs/new_surveys_status.csv"
+
+
+def test_end_date_from_wfm_schedule_given_to_the_stages(fake):
+    assert flow.main(["--upc", "N/08009/04001/GJ"]) == 0
+    assert {x["end"] for x in calls(fake)} == {"2026-07-14"}
+
+
+def test_no_end_date_silver_not_run(fake, monkeypatch):
+    monkeypatch.setattr(flow, "survey_end_dates", lambda db_dir: {})
+    assert flow.main(["--upc", "N/08009/04001/GJ"]) == 1
+    assert [x["args"][x["args"].index("--only") + 1] for x in calls(fake)] == ["bronze"]
+    r = status_rows(fake)[0]
+    assert (r["bronze_status"], r["silver_status"], r["image_status"], r["gold_status"]) == \
+        ("completed", "failed", "incomplete", "incomplete")
+    assert "scheduled_date" in r["note"]
+
+
+def test_end_dates_unreadable_stops(fake, monkeypatch):
+    def boom(db_dir):
+        raise FileNotFoundError("No wfm_survey_schedule")
+    monkeypatch.setattr(flow, "survey_end_dates", boom)
+    assert flow.main(["--upc", "N/08009/04001/GJ"]) == 2
+    assert not (fake / "calls.json").exists()
+
+
+def test_survey_end_dates_reads_scheduled_date_final_approved(tmp_path):
+    import pandas as pd
+    pd.DataFrame({
+        "id": ["a", "b", "c", "d", "e"],
+        "upc": ["N/08009/04001/GJ", "N_08009_04001_GJ", "N/01002/01001/GJ", "N/01002/01001/GJ", "N/5/5/XX"],
+        "survey_phase": ["Phase 2", "2", "1", "1", "1"], "survey_cycle": ["Cycle 1", "1", "1", "1", "1"],
+        "current_status": ["Survey Final Approved", "Survey Interim Approved", "Survey Final Approved",
+                           "Survey Final Approved", "Validation in Progress"],
+        "scheduled_date": ["2026-07-14 00:00:00", "2026-01-01", "2026-05-01", "2026-05-09", "2026-02-02"],
+    }).to_csv(tmp_path / "wfm_survey_schedule.csv", index=False)
+    got = flow.survey_end_dates(str(tmp_path))
+    assert got == {("N/08009/04001/GJ", "2", "1"): "2026-07-14"}          # interim ignored; 01002: two dates -> none
