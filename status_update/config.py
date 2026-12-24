@@ -32,7 +32,7 @@ ENV_FILE = ROOT_DIR / ".env"
 GOLD_DEFAULT = "s3://dhms-new-stgae/DHMS/NSV/Gold"
 
 DEFAULTS = {
-    "STATUS_DIC_ROOT": "s3://dhms-new-stgae/NSV/DHMS/DIC_Staging",
+    "STATUS_DIC_ROOT": "s3://dhms-new-stgae/DHMS/DIC/PROD",
     "STATUS_SILVER_ROOT": "s3://dhms-new-stgae/DHMS/NSV/Silver",
     "STATUS_SILVER_SUBFOLDER": "dlm_kpi_new",
     "DROP_ROWS_WITHOUT_IDS": "True",

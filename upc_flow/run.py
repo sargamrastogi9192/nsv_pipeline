@@ -367,7 +367,7 @@ class StatusFile:
 # The start date is not needed: silver takes it from the D2 Inputs (Thresholds) 'Date of Survey'.
 END_DATE_COLUMN = "scheduled_date"
 END_DATE_STATUS = "Survey Final Approved"
-DB_TABLES_DEFAULT = "s3://dhms-new-stgae/NSV/DHMS/DIC_Staging/Latest"
+DB_TABLES_DEFAULT = "s3://dhms-new-stgae/DHMS/DIC/PROD/Latest"
 
 
 def survey_end_dates(db_dir):

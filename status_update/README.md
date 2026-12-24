@@ -13,7 +13,7 @@ our gold modules instead of its own copy, so the two can't drift apart.
 ```
 00:30 IST  wfm_flow.trigger (cron)   WFM surveys: bronze -> silver -> gold (Gold/Latest) -> push_silver, push_gold
            upc_flow (by hand)        NSV downloads: bronze -> silver -> gold (Gold/Latest_v2), never pushed
-daily      DB export                 DIC_Staging/year=/month=/day=/ (udm_defect_reference, dlm_defect_case, ...)
+daily      DB export                 DIC/PROD/year=/month=/day=/ (udm_defect_reference, dlm_defect_case, ...)
 02:00 IST  python -m status_update   both sources, below (waits for the trigger if it is still running)
 ```
 
@@ -24,7 +24,7 @@ daily      DB export                 DIC_Staging/year=/month=/day=/ (udm_defect_
 | `wfm` | `Gold/Latest` (WFM surveys) | `Gold/Latest/status_update/` | pushed, then written back into `Gold/Latest` |
 | `nsv` | `Gold/Latest_v2` (NSV downloads) | `Gold/Latest_v2/status_update/` | never pushed (survey_id placeholders on, as upc_flow) |
 
-1. **DB pulls.** It takes the newest `DIC_Staging/year=/month=/day=` folder that has both `udm_defect_reference`
+1. **DB pulls.** It takes the newest `DIC/PROD/year=/month=/day=` folder that has both `udm_defect_reference`
    and `dlm_defect_case`, and the newest earlier folder that has both.
 2. **Changed UPCs.** A UPC counts as changed when either table has a new row, a removed row, or a changed status
    (`defect_status`; `current_status` or `defect_reference_id`).
