@@ -25,8 +25,9 @@
    several servers (each write replaces only the rows of its own run; a re-run of a survey updates its row):
        zone, phase, cycle, upc, bronze_status, silver_status, image_status, gold_status, note (why it failed)
    running = started and not finished (stays so when the run is killed) | completed = finished (a passed
-   data-quality warning counts as finished) | failed = the stage failed | failed (DQ) = silver's check against D2
-   failed (silver not saved, gold not run) | failed (row drop) = gold dropped rows of the survey (no upc_id /
+   data-quality warning counts as finished; a failed DQ check against D2 is only a warning: silver is saved, its
+   dq/ report too, and the note says e.g. 'DQ vs D2 warning: 39/58 checks pass') | failed = the stage failed |
+   failed (DQ) = (older silver code only) the check against D2 stopped silver | failed (row drop) = gold dropped rows of the survey (no upc_id /
    survey_id / survey_source_id) | failed (no rows) = gold made no row for it | incomplete = not reached (an earlier
    stage failed) | not found = the UPC is not in the downloads | skipped = left out with --skip.
 5. Disk: silver does not keep its data on the EC2 disk (SILVER_PULL_PREVIOUS=0, SILVER_KEEP_LOCAL=0): the bronze copy
@@ -223,6 +224,16 @@ def silver_dq_failed(folder):
         return False
     m = re.findall(r"DQ FAIL:\s*(\d+)", f.read_text(encoding="utf-8", errors="replace"))
     return bool(m) and int(m[-1]) > 0
+
+
+def silver_dq_warning(folder):
+    """'DQ vs D2 warning: 39/58 checks pass' when the silver run log reports a failed check against D2 - silver is
+    saved anyway (the DQ is a warning; its reports are in Silver/<survey>/dq/), else ''."""
+    f = Path(folder) / "pipeline.log" if folder else None
+    if not f or not f.is_file():
+        return ""
+    m = re.findall(r"DQ vs D2 WARNING [^:]*: (.+?) \(details", f.read_text(encoding="utf-8", errors="replace"))
+    return f"DQ vs D2 warning: {m[-1]} (report: Silver/<survey>/dq/)" if m else ""
 
 
 def gold_problem(folder):
@@ -509,6 +520,8 @@ def main(argv=None):
                 r["warnings"] += dropped_dates(folder)
             failed_tables = silver_failures(folder) if stage == "silver" else None
             dq = stage == "silver" and silver_dq_failed(folder)
+            if stage == "silver" and code == 0 and silver_dq_warning(folder):   # silver saved, DQ reported
+                r["warnings"].append(silver_dq_warning(folder))
             problem, problem_note = gold_problem(folder) if stage == "gold" and code == 0 else (None, "")
             remove(folder)
             for f in (set(BRONZE_LOGS.glob("*")) - bronze_logs) if BRONZE_LOGS.is_dir() else ():
@@ -524,7 +537,7 @@ def main(argv=None):
                 log(f"  FAILED at gold: {problem_note}")
                 break
             if code == 0:
-                status.set(sv, **{STAGE_COLUMN[stage]: COMPLETED})
+                status.set(sv, **{STAGE_COLUMN[stage]: COMPLETED}, note=" | ".join(r["warnings"]))
                 continue
             if code == 1 and why and "warning (exit" in why and stage in go_on:
                 r["warnings"].append(why)

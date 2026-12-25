@@ -345,3 +345,14 @@ def test_survey_end_dates_reads_scheduled_date_final_approved(tmp_path):
     }).to_csv(tmp_path / "wfm_survey_schedule.csv", index=False)
     got = flow.survey_end_dates(str(tmp_path))
     assert got == {("N/08009/04001/GJ", "2", "1"): "2026-07-14"}          # interim ignored; 01002: two dates -> none
+
+
+def test_silver_dq_warning_goes_on_and_is_noted(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_LOG_SILVER", "UPCs: 1 | table runs FAILED: 0 | DQ WARNING: 1\n"
+                                          "DQ vs D2 WARNING N_08009_04001_GJ: 39/58 checks pass "
+                                          "(details: dq/dq_summary.csv, dq/dq_mismatches.csv)\n")
+    assert flow.main(["--upc", "N/08009/04001/GJ"]) == 0
+    assert [x["args"][x["args"].index("--only") + 1] for x in calls(fake)] == ["bronze", "silver", "images", "gold"]
+    r = status_rows(fake)[0]
+    assert (r["silver_status"], r["image_status"], r["gold_status"]) == ("completed", "completed", "completed")
+    assert "DQ vs D2 warning: 39/58 checks pass" in r["note"]
